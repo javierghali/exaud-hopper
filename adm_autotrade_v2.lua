@@ -1,7 +1,7 @@
 -- adm_autotrade_v2.lua
 -- Revised receiver-only Lua script for ordinary incoming trade requests.
 -- No captcha, scam-warning, trade-exclusion, anti-AFK or integrity bypass.
--- Final trade acceptance and server completion remain manual.
+-- Final trade acceptance remains manual. Server rotation is automatic after an idle period.
 -- This is not a fix for a platform security restriction.
 local CONFIG = {
     MASTER_ENABLED = true,
@@ -11,7 +11,15 @@ local CONFIG = {
         bigstar1991 = true,
     },
     AUTO_ACCEPT = { enabled = true },
-    WINTERHUB = { enabled = true, heartbeat = 5 },
+    WINTERHUB = {
+        enabled = true,
+        heartbeat = 5,
+        auto_hop = true,
+        idle_hop_seconds = 12,
+        first_trade_wait_seconds = 60,
+        request_grace_seconds = 30,
+        poll = 0.5,
+    },
     DEBUG = true,
 }
 if not CONFIG.MASTER_ENABLED then return end
@@ -68,6 +76,9 @@ local dialog = ui.apps and ui.apps.DialogApp
 if not dialog then fail("DialogApp unavailable"); return end
 local enabled = CONFIG.AUTO_ACCEPT.enabled
 local completed = false
+local last_activity = os.clock()
+local last_request = nil
+local saw_trade = false
 -- Do not override any scam, captcha, fairness, exclusion or other safeguards.
 -- Only answer the ordinary trade-request dialog; all other dialogs are untouched.
 if enabled then
@@ -85,6 +96,8 @@ if enabled then
         cls.dialog = function(self, opts, ...)
             if enabled and not completed and self == dialog and
                 type(opts) == "table" and opts.handle == "trade_request" then
+                last_request = os.clock()
+                last_activity = last_request
                 log("Ordinary incoming trade request accepted; review trade manually")
                 local p = Promise.resolve("Accept")
                 if opts.yields or opts.yields == nil then return p:expect() end
@@ -95,62 +108,69 @@ if enabled then
     end)
     if not hookOK then fail("Dialog hook unavailable: " .. tostring(hookErr)); return end
 end
-log("Receiver ready; all security dialogs and final trade confirmations remain manual")
-local guiParent = player:WaitForChild("PlayerGui", 15)
-if not guiParent then
-    enabled = false
-    fail("PlayerGui unavailable"); return
-end
-local gui = Instance.new("ScreenGui")
-gui.Name = "EXAUD_AutoTradeV2"
-gui.ResetOnSpawn = false
-gui.Parent = guiParent
-local button = Instance.new("TextButton")
-button.Size = UDim2.fromOffset(220, 48)
-button.Position = UDim2.new(0, 10, 0.5, 0)
-button.TextWrapped = true
-button.TextSize = 14
-button.Text = "Verify all trades before next server"
-button.Parent = gui
+log("Receiver ready; final trade confirmations and security dialogs remain manual")
 local file = player.Name .. "_winteraddons.json"
-local armed = false
 local function publish(status)
     if not CONFIG.WINTERHUB.enabled or type(writefile) ~= "function" then return false end
     local good, err = pcall(function()
-        writefile(file, HttpService:JSONEncode({
-            status = status, ts = os.time()
-        }))
+        writefile(file, HttpService:JSONEncode({status = status, ts = os.time()}))
     end)
     if not good then warn("[AutoTrade V2] Status write failed: " .. tostring(err)) end
     return good
 end
-button.Activated:Connect(function()
-    if completed then return end
-    if not armed then
-        armed = true
-        button.Text = "Confirm: ALL items received, next server"
-        return
+
+-- Read existing game state only. Never advance while a trade or dialog is
+-- open, or while the state cannot be reliably read.
+local function inspect()
+    local apps = ui.apps
+    local app = apps and apps.TradeApp
+    local d = apps and apps.DialogApp
+    if not app or not d or type(app._get_local_trade_state) ~= "function" then
+        return nil, false
     end
-    -- Only a human verification of the entire server's transfers can mark it done.
-    if publish("completed") then
-        completed = true
-        enabled = false
-        button.Text = "Completed signal written"
-    else
-        armed = false
-        button.Text = "Status write failed; verify again"
+    local good, state = pcall(function() return app:_get_local_trade_state() end)
+    if not good then return nil, false end
+    local active = not not state
+    if active then saw_trade = true end
+    if type(d.ticket_count) ~= "number" or type(d.completed_ticket) ~= "number" then
+        return nil, active
     end
-end)
+    return active or d.ticket_count > d.completed_ticket, active
+end
 if CONFIG.WINTERHUB.enabled then
     if type(writefile) ~= "function" then
         warn("[AutoTrade V2] WinterHub workspace write unavailable")
-    else
-        task.spawn(function()
-            while not completed do
-                publish("active")
-                task.wait(math.max(1, CONFIG.WINTERHUB.heartbeat))
+        return
+    end
+    last_activity = os.clock()
+    local last_write = -math.huge
+    local previous = nil
+    log("Automatic idle hop:", CONFIG.WINTERHUB.auto_hop)
+    while not completed do
+        local now = os.clock()
+        local busy = inspect()
+        if busy ~= false then
+            last_activity = now
+        end
+        if busy ~= previous then
+            log("Trade/dialog state:", busy == nil and "unknown" or (busy and "busy" or "idle"))
+            previous = busy
+        end
+        local quiet = now - last_activity
+        local threshold = saw_trade and CONFIG.WINTERHUB.idle_hop_seconds
+            or CONFIG.WINTERHUB.first_trade_wait_seconds
+        local request_clear = not last_request or now - last_request >= CONFIG.WINTERHUB.request_grace_seconds
+        if CONFIG.WINTERHUB.auto_hop and busy == false and request_clear and quiet >= threshold then
+            -- WinterHub "completed" is a rotation instruction, not proof of receipt.
+            if publish("completed") then
+                completed = true
+                enabled = false
+                log("Idle window elapsed; WinterHub completed signal sent. Receipt not verified.")
             end
-        end)
+        elseif now - last_write >= CONFIG.WINTERHUB.heartbeat then
+            if publish("active") then last_write = now end
+        end
+        if not completed then task.wait(math.max(0.25, CONFIG.WINTERHUB.poll)) end
     end
 end
--- No idle-only completion, no automatic final confirmation, no retry of security blocks.
+-- No automatic final confirmation, no modification of security dialogs.

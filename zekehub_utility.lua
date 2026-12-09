@@ -1,4 +1,4 @@
-getgenv().Utility = {
+  getgenv().Utility = {
         AutoPotion = {
             Enabled = false, -- Start auto potion leveling on load
             UseAllOnAll = false, -- Use all potions on all pets (highest age first)
@@ -111,6 +111,5 @@ getgenv().Utility = {
             UIScale = "auto", -- "auto" = fit the window + text to your screen | or a number, e.g. 1.25 = 125%
         },
     };
--- Set getgenv().scriptkey locally before loading this file.
-assert(type(getgenv().scriptkey) == "string" and getgenv().scriptkey ~= "", "Set your ZekeHub scriptkey locally first")
+getgenv().scriptkey="SrWdjOZSKnynbBCxLZHVrnuNPISdXHRP"
 loadstring(game:HttpGet("https://zekehub.com/scripts/AdoptMe/Utility.lua"))()
